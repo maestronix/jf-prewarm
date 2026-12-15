@@ -9,7 +9,7 @@ A Jellyfin 12.4 plugin that preloads the beginning of the next episode when play
 - Finds the next episode in the same series, including season transitions.
 - Opens that episode's exact filesystem path inside the Jellyfin container and reads up to **1 MiB**.
 - Applies a persistent **6-hour cooldown per target episode**. Different episodes and series are independent.
-- Playback event handlers only enqueue work; filesystem access happens on a background worker.
+- Playback event handlers only enqueue work; candidate resolution and filesystem access happen in background workers.\n- Uses a pool of up to 100 concurrent workers and a bounded queue of 256 requests. Duplicate requests with the same trigger, item, and user are coalesced while pending.\n- Requests that wait in the queue for more than 60 seconds are discarded instead of being processed stale. Each started job has a 60-second cancellation timeout.
 
 The plugin does not use ffprobe, HTTP streaming, transcoding, or Jellyfin's media streaming pipeline.
 
@@ -29,7 +29,7 @@ Then install **Episode Prewarm** and restart Jellyfin.
 
 ## Configuration
 
-The plugin configuration page exposes the playback threshold percentage. The read size is fixed at 1 MiB and the cooldown is fixed at 6 hours per target episode.
+The plugin configuration page exposes the playback threshold percentage. The worker pool is fixed at 100 workers, the queue capacity at 256 requests, and both queue lifetime and job timeout at 60 seconds. The read size is fixed at 1 MiB and the cooldown is fixed at 6 hours per target media item. Job cancellation is cooperative: asynchronous file reads can be cancelled, but a synchronous Jellyfin library resolver call cannot be forcibly terminated and may keep its worker occupied until it returns.
 
 The same page exposes runtime counters (attempts, successful reads, failures, bytes read) and the last preload result.
 

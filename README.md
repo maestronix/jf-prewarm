@@ -9,7 +9,8 @@ A Jellyfin 12.4 plugin that preloads the beginning of the next episode when play
 - Finds the next episode in the same series, including season transitions.
 - Opens that episode's exact filesystem path inside the Jellyfin container and reads up to **1 MiB**.
 - Applies a persistent **6-hour cooldown per target episode**. Different episodes and series are independent.
-- Playback event handlers only enqueue work; candidate resolution and filesystem access happen in background workers.\n- Uses a pool of up to 100 concurrent workers and a bounded queue of 256 requests. Duplicate requests with the same trigger, item, and user are coalesced while pending.\n- Requests that wait in the queue for more than 60 seconds are actively purged by a separate queue-expiry loop (checked every 5 seconds), even when all processing workers are busy. Each started job has a 60-second cancellation timeout.
+- Playback event handlers only enqueue work; candidate resolution and filesystem access happen in background workers.
+- Uses 100 concurrent workers and a bounded queue of 256 requests. Duplicate requests with the same trigger, item, and user are coalesced while pending.\n- Requests that wait in the queue for more than 60 seconds are actively purged by a separate queue-expiry loop (checked every 5 seconds), even when all processing workers are busy. Each started job has a 60-second cancellation timeout.
 
 The plugin does not use ffprobe, HTTP streaming, transcoding, or Jellyfin's media streaming pipeline.
 

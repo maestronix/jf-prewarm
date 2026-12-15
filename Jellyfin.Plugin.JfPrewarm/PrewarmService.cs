@@ -18,6 +18,7 @@ public sealed class PrewarmService : BackgroundService
 
     private static readonly TimeSpan Cooldown = TimeSpan.FromHours(6);
     private static readonly TimeSpan QueueLifetime = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan QueueSweepInterval = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan JobTimeout = TimeSpan.FromSeconds(60);
 
     private readonly ISessionManager _sessionManager;
@@ -32,6 +33,7 @@ public sealed class PrewarmService : BackgroundService
         });
 
     private readonly ConcurrentDictionary<PrewarmRequest, byte> _pending = new();
+    private readonly object _queueLock = new();
     private readonly object _stateLock = new();
 
     public PrewarmService(
@@ -131,7 +133,13 @@ public sealed class PrewarmService : BackgroundService
         }
 
         var queuedRequest = new QueuedPrewarmRequest(request, DateTime.UtcNow);
-        if (!_queue.Writer.TryWrite(queuedRequest))
+        bool written;
+        lock (_queueLock)
+        {
+            written = _queue.Writer.TryWrite(queuedRequest);
+        }
+
+        if (!written)
         {
             _pending.TryRemove(request, out _);
             return false;
@@ -143,18 +151,27 @@ public sealed class PrewarmService : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var workers = Enumerable.Range(1, WorkerCount)
-            .Select(workerId => RunWorkerAsync(workerId, stoppingToken))
-            .ToArray();
+            .Select(workerId => RunWorkerAsync(workerId, stoppingToken));
+        var queueExpiry = ExpireQueuedRequestsAsync(stoppingToken);
 
-        await Task.WhenAll(workers).ConfigureAwait(false);
+        await Task.WhenAll(workers.Append(queueExpiry)).ConfigureAwait(false);
     }
 
     private async Task RunWorkerAsync(int workerId, CancellationToken stoppingToken)
     {
         try
         {
-            await foreach (var queuedRequest in _queue.Reader.ReadAllAsync(stoppingToken).ConfigureAwait(false))
+            while (await _queue.Reader.WaitToReadAsync(stoppingToken).ConfigureAwait(false))
             {
+                QueuedPrewarmRequest queuedRequest;
+                lock (_queueLock)
+                {
+                    if (!_queue.Reader.TryRead(out queuedRequest!))
+                    {
+                        continue;
+                    }
+                }
+
                 var request = queuedRequest.Request;
 
                 try
@@ -206,6 +223,58 @@ public sealed class PrewarmService : BackgroundService
                 finally
                 {
                     _pending.TryRemove(request, out _);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            // Normal shutdown.
+        }
+    }
+
+    private async Task ExpireQueuedRequestsAsync(CancellationToken stoppingToken)
+    {
+        try
+        {
+            while (!stoppingToken.IsCancellationRequested)
+            {
+                await Task.Delay(QueueSweepInterval, stoppingToken).ConfigureAwait(false);
+
+                var retained = new List<QueuedPrewarmRequest>();
+                var expired = new List<QueuedPrewarmRequest>();
+
+                lock (_queueLock)
+                {
+                    while (_queue.Reader.TryRead(out var queuedRequest))
+                    {
+                        if (DateTime.UtcNow - queuedRequest.EnqueuedUtc > QueueLifetime)
+                        {
+                            expired.Add(queuedRequest);
+                        }
+                        else
+                        {
+                            retained.Add(queuedRequest);
+                        }
+                    }
+
+                    foreach (var queuedRequest in retained)
+                    {
+                        if (!_queue.Writer.TryWrite(queuedRequest))
+                        {
+                            expired.Add(queuedRequest);
+                        }
+                    }
+                }
+
+                foreach (var queuedRequest in expired)
+                {
+                    _pending.TryRemove(queuedRequest.Request, out _);
+                    _logger.LogInformation(
+                        "Discarding expired {TriggerSource} request for item {ItemId}, user {UserId}; queue lifetime is {QueueLifetime}.",
+                        queuedRequest.Request.Source,
+                        queuedRequest.Request.ItemId,
+                        queuedRequest.Request.UserId,
+                        QueueLifetime);
                 }
             }
         }

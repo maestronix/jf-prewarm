@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Threading.Channels;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
@@ -12,16 +13,20 @@ namespace Jellyfin.Plugin.JfPrewarm;
 public sealed class PrewarmService : BackgroundService
 {
     private const int ReadSize = 1024 * 1024;
+    private const int WorkerCount = 100;
+    private const int QueueCapacity = 256;
 
     private static readonly TimeSpan Cooldown = TimeSpan.FromHours(6);
+    private static readonly TimeSpan QueueLifetime = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan JobTimeout = TimeSpan.FromSeconds(60);
 
     private readonly ISessionManager _sessionManager;
     private readonly PrewarmCandidateResolver _candidateResolver;
     private readonly ILogger<PrewarmService> _logger;
-    private readonly Channel<PrewarmRequest> _queue = Channel.CreateBounded<PrewarmRequest>(
-        new BoundedChannelOptions(256)
+    private readonly Channel<QueuedPrewarmRequest> _queue = Channel.CreateBounded<QueuedPrewarmRequest>(
+        new BoundedChannelOptions(QueueCapacity)
         {
-            SingleReader = true,
+            SingleReader = false,
             SingleWriter = false,
             FullMode = BoundedChannelFullMode.Wait
         });
@@ -46,8 +51,16 @@ public sealed class PrewarmService : BackgroundService
         _sessionManager.PlaybackProgress += OnPlaybackProgress;
         _sessionManager.PlaybackStart += OnPlaybackProgress;
         _sessionManager.SessionStarted += OnSessionStarted;
-        _logger.LogInformation("Episode Prewarm started. Trigger threshold: {Threshold}%.", GetThreshold());
-        _logger.LogInformation("Global prewarm cooldown: {Cooldown}.", Cooldown);
+        _logger.LogInformation(
+            "Episode Prewarm started. Trigger threshold: {Threshold}%. Worker count: {WorkerCount}. Queue capacity: {QueueCapacity}.",
+            GetThreshold(),
+            WorkerCount,
+            QueueCapacity);
+        _logger.LogInformation(
+            "Global prewarm cooldown: {Cooldown}. Queue lifetime: {QueueLifetime}. Job timeout: {JobTimeout}.",
+            Cooldown,
+            QueueLifetime,
+            JobTimeout);
         return base.StartAsync(cancellationToken);
     }
 
@@ -117,7 +130,8 @@ public sealed class PrewarmService : BackgroundService
             return false;
         }
 
-        if (!_queue.Writer.TryWrite(request))
+        var queuedRequest = new QueuedPrewarmRequest(request, DateTime.UtcNow);
+        if (!_queue.Writer.TryWrite(queuedRequest))
         {
             _pending.TryRemove(request, out _);
             return false;
@@ -128,31 +142,108 @@ public sealed class PrewarmService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        await foreach (var request in _queue.Reader.ReadAllAsync(stoppingToken).ConfigureAwait(false))
+        var workers = Enumerable.Range(1, WorkerCount)
+            .Select(workerId => RunWorkerAsync(workerId, stoppingToken))
+            .ToArray();
+
+        await Task.WhenAll(workers).ConfigureAwait(false);
+    }
+
+    private async Task RunWorkerAsync(int workerId, CancellationToken stoppingToken)
+    {
+        try
         {
-            try
+            await foreach (var queuedRequest in _queue.Reader.ReadAllAsync(stoppingToken).ConfigureAwait(false))
             {
-                await ProcessRequestAsync(request, stoppingToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Unhandled prewarm worker error for {TriggerSource} request {ItemId}.", request.Source, request.ItemId);
-            }
-            finally
-            {
-                _pending.TryRemove(request, out _);
+                var request = queuedRequest.Request;
+
+                try
+                {
+                    var queueAge = DateTime.UtcNow - queuedRequest.EnqueuedUtc;
+                    if (queueAge > QueueLifetime)
+                    {
+                        _logger.LogInformation(
+                            "Discarding expired {TriggerSource} request for item {ItemId}, user {UserId}; it waited {QueueAge} (limit {QueueLifetime}). Worker {WorkerId}.",
+                            request.Source,
+                            request.ItemId,
+                            request.UserId,
+                            queueAge,
+                            QueueLifetime,
+                            workerId);
+                        continue;
+                    }
+
+                    using var jobCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                    jobCancellation.CancelAfter(JobTimeout);
+
+                    _logger.LogDebug(
+                        "Worker {WorkerId} started {TriggerSource} request for item {ItemId}, user {UserId} after {QueueAge} in queue.",
+                        workerId,
+                        request.Source,
+                        request.ItemId,
+                        request.UserId,
+                        queueAge);
+
+                    await ProcessRequestAsync(request, jobCancellation.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (OperationCanceledException)
+                {
+                    RecordTimeout(request, workerId);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(
+                        ex,
+                        "Unhandled prewarm worker {WorkerId} error for {TriggerSource} request {ItemId}.",
+                        workerId,
+                        request.Source,
+                        request.ItemId);
+                }
+                finally
+                {
+                    _pending.TryRemove(request, out _);
+                }
             }
         }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            // Normal shutdown.
+        }
+    }
+
+    private void RecordTimeout(PrewarmRequest request, int workerId)
+    {
+        lock (_stateLock)
+        {
+            var config = Plugin.Instance.Configuration;
+            config.FailedPreloads++;
+            config.LastResult = $"Timed out resolving or preloading {request.ItemId?.ToString() ?? request.Source.ToString()}.";
+            Plugin.Instance.SaveConfiguration();
+        }
+
+        _logger.LogWarning(
+            "Prewarm {TriggerSource} request for item {ItemId}, user {UserId} exceeded the {JobTimeout} job timeout on worker {WorkerId}. A synchronous Jellyfin resolver call cannot be forcibly interrupted; the worker is released only if that call returns.",
+            request.Source,
+            request.ItemId,
+            request.UserId,
+            JobTimeout,
+            workerId);
     }
 
     private async Task ProcessRequestAsync(PrewarmRequest request, CancellationToken cancellationToken)
     {
-        PrewarmCandidate? candidate;
+        var resolverStopwatch = Stopwatch.StartNew();
+        _logger.LogDebug(
+            "Starting candidate resolution for {TriggerSource} request, item {ItemId}, user {UserId}.",
+            request.Source,
+            request.ItemId,
+            request.UserId);
 
+        PrewarmCandidate? candidate;
         try
         {
             candidate = _candidateResolver.Resolve(request);
@@ -161,11 +252,20 @@ public sealed class PrewarmService : BackgroundService
         {
             _logger.LogError(
                 ex,
-                "Candidate resolution failed for {TriggerSource} trigger and user {UserId}.",
+                "Candidate resolution failed for {TriggerSource} trigger and user {UserId} after {ResolverDuration}.",
                 request.Source,
-                request.UserId);
+                request.UserId,
+                resolverStopwatch.Elapsed);
             throw;
         }
+
+        resolverStopwatch.Stop();
+        _logger.LogDebug(
+            "Candidate resolution completed for {TriggerSource} request in {ResolverDuration}.",
+            request.Source,
+            resolverStopwatch.Elapsed);
+
+        cancellationToken.ThrowIfCancellationRequested();
 
         if (candidate is null)
         {
@@ -308,4 +408,6 @@ public sealed class PrewarmService : BackgroundService
 
         return totalRead;
     }
+
+    private sealed record QueuedPrewarmRequest(PrewarmRequest Request, DateTime EnqueuedUtc);
 }
